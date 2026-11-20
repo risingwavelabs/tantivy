@@ -520,6 +520,59 @@ impl IndexMerger {
             self.get_doc_id_from_concatenated_data()?
         };
 
+        self.write_with_mapping(target_segment, &doc_id_mapping)
+    }
+
+    pub(crate) fn mapping_with_doc_id_order(
+        &self,
+        order: Vec<DocAddress>,
+    ) -> crate::Result<SegmentDocIdMapping> {
+        let invalid_order = || {
+            crate::TantivyError::InvalidArgument(
+                "Explicit merge order must contain all live docs once, in source doc ID order"
+                    .into(),
+            )
+        };
+        if order.len() != self.total_num_new_docs() {
+            return Err(invalid_order());
+        }
+        let mut live_docs: Vec<_> = self
+            .readers
+            .iter()
+            .map(SegmentReader::doc_ids_alive)
+            .collect();
+        let mut stacked = true;
+        let mut previous_ord = 0;
+        for addr in &order {
+            if live_docs
+                .get_mut(addr.segment_ord as usize)
+                .and_then(Iterator::next)
+                != Some(addr.doc_id)
+            {
+                return Err(invalid_order());
+            }
+            stacked &= previous_ord <= addr.segment_ord;
+            previous_ord = addr.segment_ord;
+        }
+        let mapping_type = if !stacked {
+            MappingType::Shuffled
+        } else if self.readers.iter().any(SegmentReader::has_deletes) {
+            MappingType::StackedWithDeletes
+        } else {
+            MappingType::Stacked
+        };
+        Ok(SegmentDocIdMapping::new(
+            order,
+            mapping_type,
+            self.collect_alive_bitsets(),
+        ))
+    }
+
+    pub(crate) fn write_with_mapping(
+        &self,
+        target_segment: &Segment,
+        doc_id_mapping: &SegmentDocIdMapping,
+    ) -> crate::Result<u32> {
         // Merge plugins in write order (matching `Index::all_plugins`):
         // inverted index, then fast_fields, store, and custom plugins.
         for plugin in builtin_plugins()
@@ -529,7 +582,7 @@ impl IndexMerger {
             debug!("merge-plugin: {:?}", plugin.extensions());
             plugin.merge(PluginMergeContext {
                 readers: &self.readers,
-                doc_id_mapping: &doc_id_mapping,
+                doc_id_mapping,
                 target_segment,
                 schema: &self.schema,
                 settings: &self.index_settings,
@@ -563,6 +616,50 @@ mod tests {
         assert_nearly_equals, schema, DateTime, DocAddress, DocId, DocSet, IndexSettings,
         IndexSortByField, IndexWriter, Order, Searcher,
     };
+
+    #[test]
+    fn test_explicit_merge_rejects_invalid_order() -> crate::Result<()> {
+        use crate::directory::RamDirectory;
+        use crate::indexer::merge_filtered_segments_with_doc_id_order;
+
+        let mut builder = schema::Schema::builder();
+        let text = builder.add_text_field("text", TEXT);
+        let index = Index::create_in_ram(builder.build());
+        {
+            let mut writer = index.writer_for_tests()?;
+            writer.add_document(doc!(text => "a"))?;
+            writer.add_document(doc!(text => "b"))?;
+            writer.commit()?;
+        }
+        let segments = index.searchable_segments()?;
+        let merge = |order| {
+            merge_filtered_segments_with_doc_id_order(
+                &segments,
+                index.settings().clone(),
+                vec![None],
+                order,
+                RamDirectory::create(),
+            )
+        };
+        let a = DocAddress::new(0, 0);
+        let b = DocAddress::new(0, 1);
+        for order in [
+            vec![a],
+            vec![a, a],
+            vec![b, a],
+            vec![a, DocAddress::new(1, 1)],
+        ] {
+            assert!(matches!(
+                merge(order),
+                Err(crate::TantivyError::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(
+            merge(vec![a, b])?.searchable_segment_metas()?[0].num_docs(),
+            2
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_index_merger_no_deletes() -> crate::Result<()> {

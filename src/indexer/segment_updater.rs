@@ -25,7 +25,7 @@ use crate::indexer::stamper::Stamper;
 use crate::indexer::{
     DefaultMergePolicy, MergeCandidate, MergeOperation, MergePolicy, SegmentEntry,
 };
-use crate::{FutureResult, Opstamp, TantivyError};
+use crate::{DocAddress, FutureResult, Opstamp, TantivyError};
 
 const PANIC_CAUGHT: &str = "Panic caught in merge thread";
 
@@ -196,6 +196,56 @@ pub fn merge_filtered_segments<T: Into<Box<dyn Directory>>>(
     filter_doc_ids: Vec<Option<AliveBitSet>>,
     output_directory: T,
 ) -> crate::Result<Index> {
+    merge_filtered_segments_impl(
+        segments,
+        target_settings,
+        filter_doc_ids,
+        None,
+        output_directory,
+    )
+}
+
+/// Like [`merge_filtered_segments`], but assigns new doc IDs in the supplied order.
+///
+/// Each address uses the ordinal in `segments` and the old doc ID. The mapping must visit
+/// every live doc exactly once, preserving doc ID order within each source. Callers must omit
+/// source segments that already have no live docs in their metadata and supply one filter
+/// entry per source. `target_settings.sort_by_field` must be unset.
+pub fn merge_filtered_segments_with_doc_id_order<T: Into<Box<dyn Directory>>>(
+    segments: &[Segment],
+    target_settings: IndexSettings,
+    filter_doc_ids: Vec<Option<AliveBitSet>>,
+    doc_id_order: Vec<DocAddress>,
+    output_directory: T,
+) -> crate::Result<Index> {
+    if target_settings.sort_by_field.is_some()
+        || filter_doc_ids.len() != segments.len()
+        || segments
+            .iter()
+            .any(|segment| segment.meta().num_docs() == 0)
+    {
+        return Err(TantivyError::InvalidArgument(
+            "Explicit merge order requires unsorted settings, live source segments and one filter \
+             entry per segment"
+                .into(),
+        ));
+    }
+    merge_filtered_segments_impl(
+        segments,
+        target_settings,
+        filter_doc_ids,
+        Some(doc_id_order),
+        output_directory,
+    )
+}
+
+fn merge_filtered_segments_impl<T: Into<Box<dyn Directory>>>(
+    segments: &[Segment],
+    target_settings: IndexSettings,
+    filter_doc_ids: Vec<Option<AliveBitSet>>,
+    doc_id_order: Option<Vec<DocAddress>>,
+    output_directory: T,
+) -> crate::Result<Index> {
     if segments.is_empty() {
         // If there are no indices to merge, there is no need to do anything.
         return Err(crate::TantivyError::InvalidArgument(
@@ -224,6 +274,9 @@ pub fn merge_filtered_segments<T: Into<Box<dyn Directory>>>(
         segments,
         filter_doc_ids,
     )?;
+    let mapping = doc_id_order
+        .map(|order| merger.mapping_with_doc_id_order(order))
+        .transpose()?;
 
     let mut merged_index = Index::create(
         output_directory,
@@ -242,7 +295,10 @@ pub fn merge_filtered_segments<T: Into<Box<dyn Directory>>>(
 
     let merged_segment = merged_index.new_segment();
     let merged_segment_id = merged_segment.id();
-    let num_docs = merger.write(&merged_segment)?;
+    let num_docs = match mapping {
+        Some(mapping) => merger.write_with_mapping(&merged_segment, &mapping)?,
+        None => merger.write(&merged_segment)?,
+    };
 
     let segment_meta = merged_index.new_segment_meta(merged_segment_id, num_docs);
 
