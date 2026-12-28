@@ -54,6 +54,15 @@ impl PositionReader {
         })
     }
 
+    /// Same as [`Self::open`], but reuses the decoding buffer.
+    pub(crate) fn reopen(&mut self, mut positions_data: OwnedBytes) -> io::Result<()> {
+        let num_positions_bitpacked_blocks = VInt::deserialize(&mut positions_data)?.0 as usize;
+        (self.original_bit_widths, self.original_positions) =
+            positions_data.split(num_positions_bitpacked_blocks);
+        self.reset();
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.positions = self.original_positions.clone();
         self.bit_widths = self.original_bit_widths.clone();

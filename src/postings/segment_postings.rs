@@ -1,10 +1,14 @@
+use std::io;
+
 use common::HasLen;
 
+use crate::directory::OwnedBytes;
 use crate::docset::DocSet;
 use crate::fastfield::AliveBitSet;
 use crate::positions::PositionReader;
 use crate::postings::compression::COMPRESSION_BLOCK_SIZE;
 use crate::postings::{BlockSegmentPostings, Postings};
+use crate::schema::IndexRecordOption;
 use crate::{DocId, TERMINATED};
 
 /// `SegmentPostings` represents the inverted list or postings associated with
@@ -17,6 +21,19 @@ pub struct SegmentPostings {
     pub(crate) block_cursor: BlockSegmentPostings,
     cur: usize,
     position_reader: Option<PositionReader>,
+    position_cursor: PositionCursor,
+}
+
+/// Remembers the number of positions before a document of a block, so that reading the positions of
+/// all documents in order does not sum up the frequencies from the start of the block each time.
+#[derive(Clone, Default)]
+struct PositionCursor {
+    /// Offset of the first position of the block, which identifies the block.
+    block_offset: u64,
+    /// Index of the document in the block.
+    doc_idx: usize,
+    /// Number of positions of the documents before it in the block.
+    num_positions: u64,
 }
 
 impl SegmentPostings {
@@ -26,7 +43,28 @@ impl SegmentPostings {
             block_cursor: BlockSegmentPostings::empty(),
             cur: 0,
             position_reader: None,
+            position_cursor: PositionCursor::default(),
         }
+    }
+
+    /// Opens the postings of another term, but reuses the large decoding buffers.
+    pub(crate) fn reopen(
+        &mut self,
+        doc_freq: u32,
+        postings_data: OwnedBytes,
+        positions_data: Option<OwnedBytes>,
+        record_option: IndexRecordOption,
+        requested_option: IndexRecordOption,
+    ) -> io::Result<()> {
+        self.block_cursor
+            .reopen(doc_freq, postings_data, record_option, requested_option)?;
+        self.cur = 0;
+        self.position_cursor = PositionCursor::default();
+        match (&mut self.position_reader, positions_data) {
+            (Some(reader), Some(data)) => reader.reopen(data)?,
+            (reader, data) => *reader = data.map(PositionReader::open).transpose()?,
+        }
+        Ok(())
     }
 
     /// Compute the number of non-deleted documents.
@@ -34,6 +72,11 @@ impl SegmentPostings {
     /// This method will clone and scan through the posting lists.
     /// (this is a rather expensive operation).
     pub fn doc_freq_given_deletes(&self, alive_bitset: &AliveBitSet) -> u32 {
+        if (self.doc_freq() as usize) < COMPRESSION_BLOCK_SIZE {
+            // The only block is already loaded.
+            let docs = self.block_cursor.docs().iter();
+            return docs.filter(|&&doc| alive_bitset.is_alive(doc)).count() as u32;
+        }
         let mut docset = self.clone();
         let mut doc_freq = 0;
         loop {
@@ -149,6 +192,7 @@ impl SegmentPostings {
             block_cursor: segment_block_postings,
             cur: 0, // cursor within the block
             position_reader,
+            position_cursor: PositionCursor::default(),
         }
     }
 }
@@ -237,11 +281,20 @@ impl Postings for SegmentPostings {
                 !self.block_cursor.freqs().is_empty(),
                 "No positions available"
             );
-            let read_offset = self.block_cursor.position_offset()
-                + (self.block_cursor.freqs()[..self.cur]
-                    .iter()
-                    .cloned()
-                    .sum::<u32>() as u64);
+            let block_offset = self.block_cursor.position_offset();
+            let cursor = &mut self.position_cursor;
+            if cursor.block_offset != block_offset || cursor.doc_idx > self.cur {
+                *cursor = PositionCursor {
+                    block_offset,
+                    ..Default::default()
+                };
+            }
+            cursor.num_positions += self.block_cursor.freqs()[cursor.doc_idx..self.cur]
+                .iter()
+                .map(|&freq| freq as u64)
+                .sum::<u64>();
+            cursor.doc_idx = self.cur;
+            let read_offset = block_offset + cursor.num_positions;
             // TODO: instead of zeroing the output, we could use MaybeUninit or similar.
             output.resize(prev_len + term_freq as usize, 0u32);
             position_reader.read(read_offset, &mut output[prev_len..]);
@@ -263,6 +316,8 @@ mod tests {
     use crate::docset::{DocSet, TERMINATED};
     use crate::fastfield::AliveBitSet;
     use crate::postings::postings::Postings;
+    use crate::schema::{IndexRecordOption, TEXT};
+    use crate::DocId;
 
     #[test]
     fn test_empty_segment_postings() {
@@ -294,5 +349,89 @@ mod tests {
         let all_deleted =
             AliveBitSet::for_test_from_deleted_docs(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 12);
         assert_eq!(docs.doc_freq_given_deletes(&all_deleted), 0);
+    }
+
+    /// Returns the postings of terms that differ in their number of blocks, frequencies and
+    /// positions, together with the expected documents and positions.
+    fn terms_for_reopen() -> crate::Result<(
+        std::sync::Arc<crate::InvertedIndexReader>,
+        Vec<(crate::postings::TermInfo, Vec<(DocId, u32, Vec<u32>)>)>,
+    )> {
+        let mut schema_builder = crate::schema::Schema::builder();
+        let json = schema_builder.add_json_field("json", TEXT);
+        let index = crate::Index::create_in_ram(schema_builder.build());
+        let mut writer: crate::IndexWriter = index.writer_for_tests()?;
+        for i in 0..300u64 {
+            let text = "often ".repeat(i as usize % 4 + 1) + if i % 97 == 0 { "rare" } else { "" };
+            let value = serde_json::json!({"text": text, "number": i % 2, "id": i});
+            writer.add_document(doc!(json => value))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let inverted_index = searcher.segment_reader(0).inverted_index(json)?;
+        let mut terms = Vec::new();
+        let mut stream = inverted_index.terms().stream()?;
+        while stream.advance() {
+            let term_info = stream.value().clone();
+            let mut postings = inverted_index.read_postings_from_terminfo(&term_info, OPTION)?;
+            terms.push((term_info, collect(&mut postings)));
+        }
+        Ok((inverted_index, terms))
+    }
+
+    const OPTION: IndexRecordOption = IndexRecordOption::WithFreqsAndPositions;
+
+    fn collect(postings: &mut SegmentPostings) -> Vec<(DocId, u32, Vec<u32>)> {
+        let mut docs = Vec::new();
+        while postings.doc() != TERMINATED {
+            let mut positions = Vec::new();
+            if !postings.block_cursor.freqs().is_empty() {
+                postings.positions(&mut positions);
+            }
+            docs.push((postings.doc(), postings.term_freq(), positions));
+            postings.advance();
+        }
+        docs
+    }
+
+    #[test]
+    fn test_reopen_postings() -> crate::Result<()> {
+        let (inverted_index, terms) = terms_for_reopen()?;
+        // Numbers have no frequencies, and their terms have one or several blocks.
+        assert!(terms.len() > 300);
+        let mut postings = SegmentPostings::empty();
+        for i in 0..terms.len() {
+            // Alternate between the first terms, which are numbers, and the last ones, which are
+            // words.
+            for (term_info, expected) in [&terms[i], &terms[terms.len() - 1 - i % 4]] {
+                inverted_index.reopen_postings_from_terminfo(term_info, OPTION, &mut postings)?;
+                assert_eq!(postings.doc_freq() as usize, expected.len());
+                assert_eq!(&collect(&mut postings), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_positions_after_seek() -> crate::Result<()> {
+        let (inverted_index, terms) = terms_for_reopen()?;
+        // The word that all documents contain, up to 4 times.
+        let (term_info, expected) = (terms.iter())
+            .find(|(_, docs)| docs.len() == 300 && docs[3].1 == 4)
+            .unwrap();
+        for step in [1, 3, 50, 130] {
+            let mut postings = inverted_index.read_postings_from_terminfo(term_info, OPTION)?;
+            for (doc, freq, expected) in expected.iter().step_by(step) {
+                assert_eq!(postings.seek(*doc), *doc);
+                let mut positions = Vec::new();
+                // Reading them again returns the same positions.
+                for _ in 0..2 {
+                    postings.positions(&mut positions);
+                    assert_eq!(&positions, expected);
+                }
+                assert_eq!(postings.term_freq(), *freq);
+            }
+        }
+        Ok(())
     }
 }

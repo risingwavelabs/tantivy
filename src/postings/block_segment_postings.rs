@@ -87,6 +87,38 @@ fn split_into_skips_and_postings(
     Ok((Some(skip_data), postings_data))
 }
 
+/// Returns the skip reader, how to read frequencies, and the postings without the skip data.
+fn open_skip_reader(
+    doc_freq: u32,
+    bytes: OwnedBytes,
+    mut record_option: IndexRecordOption,
+    requested_option: IndexRecordOption,
+) -> io::Result<(SkipReader, FreqReadingOption, OwnedBytes)> {
+    let (skip_data_opt, postings_data) = split_into_skips_and_postings(doc_freq, bytes)?;
+    let skip_reader = match skip_data_opt {
+        Some(skip_data) => {
+            let block_count = doc_freq as usize / COMPRESSION_BLOCK_SIZE;
+            // 8 is the minimum size of a block with frequency (can be more if pos are stored
+            // too)
+            if skip_data.len() < 8 * block_count {
+                // the field might be encoded with frequency, but this term in particular isn't.
+                // This can happen for JSON field with term frequencies:
+                // - text terms are encoded with term freqs.
+                // - numerical terms are encoded without term freqs.
+                record_option = IndexRecordOption::Basic;
+            }
+            SkipReader::new(skip_data, doc_freq, record_option)
+        }
+        None => SkipReader::new(OwnedBytes::empty(), doc_freq, record_option),
+    };
+    let freq_reading_option = match (record_option, requested_option) {
+        (IndexRecordOption::Basic, _) => FreqReadingOption::NoFreq,
+        (_, IndexRecordOption::Basic) => FreqReadingOption::SkipFreq,
+        (_, _) => FreqReadingOption::ReadFreq,
+    };
+    Ok((skip_reader, freq_reading_option, postings_data))
+}
+
 impl BlockSegmentPostings {
     /// Opens a `BlockSegmentPostings`.
     /// `doc_freq` is the number of documents in the posting list.
@@ -97,34 +129,15 @@ impl BlockSegmentPostings {
     pub(crate) fn open(
         doc_freq: u32,
         data: FileSlice,
-        mut record_option: IndexRecordOption,
+        record_option: IndexRecordOption,
         requested_option: IndexRecordOption,
     ) -> io::Result<BlockSegmentPostings> {
-        let bytes = data.read_bytes()?;
-        let (skip_data_opt, postings_data) = split_into_skips_and_postings(doc_freq, bytes)?;
-        let skip_reader = match skip_data_opt {
-            Some(skip_data) => {
-                let block_count = doc_freq as usize / COMPRESSION_BLOCK_SIZE;
-                // 8 is the minimum size of a block with frequency (can be more if pos are stored
-                // too)
-                if skip_data.len() < 8 * block_count {
-                    // the field might be encoded with frequency, but this term in particular isn't.
-                    // This can happen for JSON field with term frequencies:
-                    // - text terms are encoded with term freqs.
-                    // - numerical terms are encoded without term freqs.
-                    record_option = IndexRecordOption::Basic;
-                }
-                SkipReader::new(skip_data, doc_freq, record_option)
-            }
-            None => SkipReader::new(OwnedBytes::empty(), doc_freq, record_option),
-        };
-
-        let freq_reading_option = match (record_option, requested_option) {
-            (IndexRecordOption::Basic, _) => FreqReadingOption::NoFreq,
-            (_, IndexRecordOption::Basic) => FreqReadingOption::SkipFreq,
-            (_, _) => FreqReadingOption::ReadFreq,
-        };
-
+        let (skip_reader, freq_reading_option, postings_data) = open_skip_reader(
+            doc_freq,
+            data.read_bytes()?,
+            record_option,
+            requested_option,
+        )?;
         let mut block_segment_postings = BlockSegmentPostings {
             doc_decoder: BlockDecoder::with_val(TERMINATED),
             block_loaded: false,
@@ -205,6 +218,31 @@ impl BlockSegmentPostings {
         }
         self.doc_freq = doc_freq;
         self.load_block();
+        Ok(())
+    }
+
+    /// Same as [`Self::open`], but reuses the large decoding buffers.
+    pub(crate) fn reopen(
+        &mut self,
+        doc_freq: u32,
+        data: OwnedBytes,
+        record_option: IndexRecordOption,
+        requested_option: IndexRecordOption,
+    ) -> io::Result<()> {
+        let (skip_reader, freq_reading_option, postings_data) =
+            open_skip_reader(doc_freq, data, record_option, requested_option)?;
+        self.freq_decoder.output_len = 0;
+        self.block_loaded = false;
+        self.freq_reading_option = freq_reading_option;
+        self.block_max_score_cache = None;
+        self.doc_freq = doc_freq;
+        self.data = postings_data;
+        self.skip_reader = skip_reader;
+        self.load_block();
+        if self.freq_decoder.output_len == 0 {
+            // The term has no frequencies. Do not return those of the previous term.
+            self.freq_decoder = BlockDecoder::with_val(1);
+        }
         Ok(())
     }
 

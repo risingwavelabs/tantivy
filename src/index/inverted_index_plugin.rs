@@ -595,29 +595,33 @@ fn write_postings_for_field(
                      indexed. Have you modified the schema?",
     );
 
-    let mut segment_postings_containing_the_term: Vec<(usize, SegmentPostings)> = vec![];
+    // The postings of the current term in each segment. They are reused for all terms, because they
+    // contain large decoding buffers.
+    let mut segment_postings = vec![SegmentPostings::empty(); readers.len()];
+    let mut segment_ords_containing_the_term: Vec<usize> = Vec::with_capacity(readers.len());
     let mut merger = PostingsMerger::new(&merged_doc_id_map);
 
     while merged_terms.advance() {
-        segment_postings_containing_the_term.clear();
+        segment_ords_containing_the_term.clear();
         let term_bytes: &[u8] = merged_terms.key();
 
         let mut total_doc_freq = 0;
 
         for (segment_ord, term_info) in merged_terms.current_segment_ords_and_term_infos() {
-            let segment_reader = &readers[segment_ord];
-            let inverted_index: &InvertedIndexReader = &field_readers[segment_ord];
-            let segment_postings =
-                inverted_index.read_postings_from_terminfo(&term_info, segment_postings_option)?;
-            let alive_bitset_opt = segment_reader.alive_bitset();
-            let doc_freq = if let Some(alive_bitset) = alive_bitset_opt {
-                segment_postings.doc_freq_given_deletes(alive_bitset)
+            let postings = &mut segment_postings[segment_ord];
+            field_readers[segment_ord].reopen_postings_from_terminfo(
+                &term_info,
+                segment_postings_option,
+                postings,
+            )?;
+            let doc_freq = if let Some(alive_bitset) = readers[segment_ord].alive_bitset() {
+                postings.doc_freq_given_deletes(alive_bitset)
             } else {
-                segment_postings.doc_freq()
+                postings.doc_freq()
             };
             if doc_freq > 0u32 {
                 total_doc_freq += doc_freq;
-                segment_postings_containing_the_term.push((segment_ord, segment_postings));
+                segment_ords_containing_the_term.push(segment_ord);
             }
         }
 
@@ -625,55 +629,50 @@ fn write_postings_for_field(
             continue;
         }
 
-        assert!(!segment_postings_containing_the_term.is_empty());
-
-        let has_term_freq = {
-            let has_term_freq = !segment_postings_containing_the_term[0]
-                .1
-                .block_cursor
-                .freqs()
-                .is_empty();
-            for (_, postings) in &segment_postings_containing_the_term[1..] {
-                if has_term_freq == postings.block_cursor.freqs().is_empty() {
-                    return Err(DataCorruption::comment_only(
-                        "Term freqs are inconsistent across segments",
-                    )
-                    .into());
-                }
-            }
-            has_term_freq
+        let has_term_freq = |segment_ord: usize| {
+            let block_cursor = &segment_postings[segment_ord].block_cursor;
+            !block_cursor.freqs().is_empty()
         };
+        let (&first_ord, other_ords) = segment_ords_containing_the_term
+            .split_first()
+            .expect("a term with documents has postings");
+        let term_has_freq = has_term_freq(first_ord);
+        if other_ords
+            .iter()
+            .any(|&segment_ord| has_term_freq(segment_ord) != term_has_freq)
+        {
+            return Err(DataCorruption::comment_only(
+                "Term freqs are inconsistent across segments",
+            )
+            .into());
+        }
 
-        field_serializer.new_term(term_bytes, total_doc_freq, has_term_freq)?;
+        field_serializer.new_term(term_bytes, total_doc_freq, term_has_freq)?;
 
+        let mut write_doc = |doc: DocId, postings: &mut SegmentPostings| {
+            let term_freq = if term_has_freq {
+                postings.positions(&mut positions_buffer);
+                postings.term_freq()
+            } else {
+                positions_buffer.clear();
+                0
+            };
+            let delta_positions = delta_computer.compute_delta(&positions_buffer);
+            field_serializer.write_doc(doc, term_freq, delta_positions);
+        };
         if doc_id_mapping.is_trivial() {
-            for (segment_ord, mut postings) in segment_postings_containing_the_term.drain(..) {
+            for &segment_ord in &segment_ords_containing_the_term {
                 let mapping = &merged_doc_id_map[segment_ord];
-                while let Some(doc) = crate::postings::next_mapped_doc(&mut postings, mapping) {
-                    let term_freq = if has_term_freq {
-                        postings.positions(&mut positions_buffer);
-                        postings.term_freq()
-                    } else {
-                        positions_buffer.clear();
-                        0
-                    };
-                    let delta_positions = delta_computer.compute_delta(&positions_buffer);
-                    field_serializer.write_doc(doc, term_freq, delta_positions);
+                let postings = &mut segment_postings[segment_ord];
+                while let Some(doc) = crate::postings::next_mapped_doc(postings, mapping) {
+                    write_doc(doc, postings);
                     postings.advance();
                 }
             }
         } else {
-            merger.reset(segment_postings_containing_the_term.drain(..));
-            while merger.advance() {
-                let term_freq = if has_term_freq {
-                    merger.positions(&mut positions_buffer);
-                    merger.term_freq()
-                } else {
-                    positions_buffer.clear();
-                    0
-                };
-                let delta_positions = delta_computer.compute_delta(&positions_buffer);
-                field_serializer.write_doc(merger.doc(), term_freq, delta_positions);
+            merger.reset(&mut segment_postings, &segment_ords_containing_the_term);
+            while let Some((doc, segment_ord)) = merger.advance(&mut segment_postings) {
+                write_doc(doc, &mut segment_postings[segment_ord]);
             }
         }
         field_serializer.close_term()?;

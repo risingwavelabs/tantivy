@@ -274,6 +274,36 @@ impl InvertedIndexReader {
         ))
     }
 
+    /// Same as [`Self::read_postings_from_terminfo`], but reuses the large decoding buffers of
+    /// `postings`.
+    pub(crate) fn reopen_postings_from_terminfo(
+        &self,
+        term_info: &TermInfo,
+        option: IndexRecordOption,
+        postings: &mut SegmentPostings,
+    ) -> io::Result<()> {
+        let option = option.downgrade(self.record_option);
+        let postings_data = self
+            .postings_file_slice
+            .read_bytes_slice(term_info.postings_range.clone())?;
+        let positions_data = if option.has_positions() {
+            let positions_range = term_info.positions_range.clone();
+            Some(
+                self.positions_file_slice
+                    .read_bytes_slice(positions_range)?,
+            )
+        } else {
+            None
+        };
+        postings.reopen(
+            term_info.doc_freq,
+            postings_data,
+            positions_data,
+            self.record_option,
+            option,
+        )
+    }
+
     /// Returns the total number of tokens recorded for all documents
     /// (including deleted documents).
     pub fn total_num_tokens(&self) -> u64 {

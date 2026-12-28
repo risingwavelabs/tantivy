@@ -5,7 +5,7 @@ use std::collections::binary_heap::PeekMut;
 use std::collections::BinaryHeap;
 
 use crate::docset::{DocSet, TERMINATED};
-use crate::postings::{Postings, SegmentPostings};
+use crate::postings::SegmentPostings;
 use crate::DocId;
 
 /// Skip to the next posting whose document is present in `mapping`.
@@ -22,25 +22,13 @@ pub(crate) fn next_mapped_doc(
     None
 }
 
-struct MappedPostings<'a> {
-    postings: SegmentPostings,
-    mapping: &'a [Option<DocId>],
-}
-
-impl MappedPostings<'_> {
-    fn advance(&mut self) -> Option<DocId> {
-        self.postings.advance();
-        next_mapped_doc(&mut self.postings, self.mapping)
-    }
-}
-
 /// Streams postings from several segments in increasing mapped document id.
 ///
-/// Create once per field and call [`Self::reset`] for each term.
+/// Create once per field and call [`Self::reset`] for each term. The postings of all segments are
+/// held by the caller, because they are too large to be moved for each term.
 pub(crate) struct PostingsMerger<'a> {
     doc_id_map: &'a [Vec<Option<DocId>>],
-    cursors: Vec<MappedPostings<'a>>,
-    /// Min-heap of `(current mapped doc, index into cursors)`.
+    /// Min-heap of `(current mapped doc, segment_ord)`.
     heap: BinaryHeap<Reverse<(DocId, usize)>>,
     primed: bool,
 }
@@ -50,94 +38,69 @@ impl<'a> PostingsMerger<'a> {
     pub(crate) fn new(doc_id_map: &'a [Vec<Option<DocId>>]) -> Self {
         Self {
             doc_id_map,
-            cursors: Vec::new(),
             heap: BinaryHeap::new(),
             primed: false,
         }
     }
 
-    /// Start merging a new term from `(segment_ord, postings)` pairs.
-    pub(crate) fn reset(&mut self, segments: impl IntoIterator<Item = (usize, SegmentPostings)>) {
-        self.cursors.clear();
+    /// Start merging a new term, which exists in the given segments. `postings` is indexed by
+    /// `segment_ord`.
+    pub(crate) fn reset(&mut self, postings: &mut [SegmentPostings], segment_ords: &[usize]) {
         self.heap.clear();
         self.primed = false;
-        let doc_id_map = self.doc_id_map;
-        for (segment_ord, mut postings) in segments {
-            let mapping = &doc_id_map[segment_ord][..];
-            if let Some(doc) = next_mapped_doc(&mut postings, mapping) {
-                self.heap.push(Reverse((doc, self.cursors.len())));
-                self.cursors.push(MappedPostings { postings, mapping });
+        for &segment_ord in segment_ords {
+            let mapping = &self.doc_id_map[segment_ord];
+            if let Some(doc) = next_mapped_doc(&mut postings[segment_ord], mapping) {
+                self.heap.push(Reverse((doc, segment_ord)));
             }
         }
     }
 
-    /// Advance to the next document. Must return `true` before the accessors are called.
-    pub(crate) fn advance(&mut self) -> bool {
-        if !self.primed {
-            self.primed = true;
-            return !self.heap.is_empty();
-        }
-        let previous = {
-            let Some(mut top) = self.heap.peek_mut() else {
-                return false;
-            };
-            let Reverse((previous, cursor_ord)) = *top;
-            match self.cursors[cursor_ord].advance() {
+    /// Advance to the next document and return it with its segment, whose postings are positioned
+    /// at the document.
+    pub(crate) fn advance(&mut self, postings: &mut [SegmentPostings]) -> Option<(DocId, usize)> {
+        if self.primed {
+            let mut top = self.heap.peek_mut()?;
+            let Reverse((previous, segment_ord)) = *top;
+            let postings = &mut postings[segment_ord];
+            postings.advance();
+            match next_mapped_doc(postings, &self.doc_id_map[segment_ord]) {
                 Some(doc) => {
                     debug_assert!(
                         doc > previous,
                         "merge mapping must preserve per-segment order"
                     );
-                    *top = Reverse((doc, cursor_ord));
+                    *top = Reverse((doc, segment_ord));
                 }
                 None => {
                     PeekMut::pop(top);
                 }
             }
-            previous
-        };
-        if let Some(Reverse((next, _))) = self.heap.peek() {
-            debug_assert!(
-                *next > previous,
-                "mapped doc ids must be strictly increasing"
-            );
         }
-        !self.heap.is_empty()
-    }
-
-    fn current(&self) -> (DocId, usize) {
-        self.heap.peek().expect("advance() returned true").0
-    }
-
-    pub(crate) fn doc(&self) -> DocId {
-        self.current().0
-    }
-
-    pub(crate) fn term_freq(&self) -> u32 {
-        self.cursors[self.current().1].postings.term_freq()
-    }
-
-    pub(crate) fn positions(&mut self, output: &mut Vec<u32>) {
-        let cursor_ord = self.current().1;
-        self.cursors[cursor_ord].postings.positions(output);
+        self.primed = true;
+        self.heap.peek().map(|top| top.0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::PostingsMerger;
-    use crate::postings::SegmentPostings;
+    use crate::postings::{Postings, SegmentPostings};
     use crate::schema::{IndexRecordOption, Schema, TEXT};
     use crate::{DocId, Index, IndexWriter, Term};
 
-    fn collect(merger: &mut PostingsMerger<'_>) -> Vec<(DocId, u32, Vec<u32>)> {
+    fn collect(
+        merger: &mut PostingsMerger<'_>,
+        postings: &mut [SegmentPostings],
+    ) -> Vec<(DocId, u32, Vec<u32>)> {
         let mut docs = Vec::new();
         let mut positions = vec![7, 7, 7];
-        while merger.advance() {
-            merger.positions(&mut positions);
-            docs.push((merger.doc(), merger.term_freq(), positions.clone()));
+        while let Some((doc, segment_ord)) = merger.advance(postings) {
+            let postings = &mut postings[segment_ord];
+            postings.positions(&mut positions);
+            docs.push((doc, postings.term_freq(), positions.clone()));
         }
-        assert!(!merger.advance());
+        assert!(merger.advance(postings).is_none());
         docs
     }
 
@@ -151,7 +114,7 @@ mod tests {
     fn postings_with_positions(
         segments: &[&[&str]],
         tokens: &[&str],
-    ) -> crate::Result<Vec<Vec<(usize, SegmentPostings)>>> {
+    ) -> crate::Result<Vec<Vec<SegmentPostings>>> {
         let mut schema_builder = Schema::builder();
         let text = schema_builder.add_text_field("text", TEXT);
         let schema = schema_builder.build();
@@ -171,12 +134,10 @@ mod tests {
         for token in tokens {
             let term = Term::from_field_text(text, token);
             let mut postings = Vec::new();
-            for (segment_ord, reader) in readers.iter().enumerate() {
-                if let Some(segment_postings) =
-                    reader.read_postings(&term, IndexRecordOption::WithFreqsAndPositions)?
-                {
-                    postings.push((segment_ord, segment_postings));
-                }
+            for reader in &readers {
+                let segment_postings =
+                    reader.read_postings(&term, IndexRecordOption::WithFreqsAndPositions)?;
+                postings.push(segment_postings.unwrap_or_else(SegmentPostings::empty));
             }
             terms.push(postings);
         }
@@ -192,25 +153,16 @@ mod tests {
             vec![None, None],
             Vec::new(),
         ];
-        let segments = [
-            (
-                0,
-                SegmentPostings::create_from_docs_and_tfs(&[(0, 1), (1, 2), (2, 3)], None),
-            ),
-            (
-                1,
-                SegmentPostings::create_from_docs_and_tfs(&[(0, 4), (1, 5)], None),
-            ),
-            (
-                2,
-                SegmentPostings::create_from_docs_and_tfs(&[(0, 9), (1, 9)], None),
-            ),
-            (3, SegmentPostings::empty()),
+        let mut segments = [
+            SegmentPostings::create_from_docs_and_tfs(&[(0, 1), (1, 2), (2, 3)], None),
+            SegmentPostings::create_from_docs_and_tfs(&[(0, 4), (1, 5)], None),
+            SegmentPostings::create_from_docs_and_tfs(&[(0, 9), (1, 9)], None),
+            SegmentPostings::empty(),
         ];
         let mut merger = PostingsMerger::new(&doc_id_map);
-        merger.reset(segments);
+        merger.reset(&mut segments, &[0, 1, 2, 3]);
         assert_eq!(
-            collect(&mut merger),
+            collect(&mut merger, &mut segments),
             without_positions(&[(0, 4), (1, 1), (2, 5), (3, 3)])
         );
     }
@@ -219,8 +171,9 @@ mod tests {
     fn test_empty_term_yields_nothing() {
         let doc_id_map = vec![vec![Some(0)]];
         let mut merger = PostingsMerger::new(&doc_id_map);
-        merger.reset([(0, SegmentPostings::empty())]);
-        assert_eq!(collect(&mut merger), Vec::new());
+        let mut segments = [SegmentPostings::empty()];
+        merger.reset(&mut segments, &[0]);
+        assert_eq!(collect(&mut merger, &mut segments), Vec::new());
     }
 
     #[test]
@@ -234,10 +187,11 @@ mod tests {
         let map1: Vec<Option<DocId>> = (0..N).map(|doc| Some(doc * 2 + 1)).collect();
         let doc_id_map = vec![map0, map1];
         let mut merger = PostingsMerger::new(&doc_id_map);
-        merger.reset([
-            (0, SegmentPostings::create_from_docs_and_tfs(&seg0, None)),
-            (1, SegmentPostings::create_from_docs_and_tfs(&seg1, None)),
-        ]);
+        let mut segments = [
+            SegmentPostings::create_from_docs_and_tfs(&seg0, None),
+            SegmentPostings::create_from_docs_and_tfs(&seg1, None),
+        ];
+        merger.reset(&mut segments, &[0, 1]);
 
         let mut expected = Vec::new();
         for doc in 0..N {
@@ -247,7 +201,10 @@ mod tests {
             expected.push((doc * 2 + 1, 1_000 + doc));
         }
         expected.sort_unstable();
-        assert_eq!(collect(&mut merger), without_positions(&expected));
+        assert_eq!(
+            collect(&mut merger, &mut segments),
+            without_positions(&expected)
+        );
     }
 
     #[test]
@@ -260,9 +217,10 @@ mod tests {
         let mut terms = postings_with_positions(&segments, &["a", "b"])?.into_iter();
         let mut merger = PostingsMerger::new(&doc_id_map);
 
-        merger.reset(terms.next().unwrap());
+        let mut segments = terms.next().unwrap();
+        merger.reset(&mut segments, &[0, 1]);
         assert_eq!(
-            collect(&mut merger),
+            collect(&mut merger, &mut segments),
             vec![
                 (0, 1, vec![0]),
                 (1, 2, vec![0, 2]),
@@ -271,9 +229,10 @@ mod tests {
             ]
         );
 
-        merger.reset(terms.next().unwrap());
+        let mut segments = terms.next().unwrap();
+        merger.reset(&mut segments, &[0, 1]);
         assert_eq!(
-            collect(&mut merger),
+            collect(&mut merger, &mut segments),
             vec![
                 (1, 1, vec![1]),
                 (2, 2, vec![0, 1]),
@@ -291,13 +250,14 @@ mod tests {
         let mut terms = postings_with_positions(&segments, &["a", "b"])?.into_iter();
         let mut merger = PostingsMerger::new(&doc_id_map);
 
-        merger.reset(terms.next().unwrap());
-        assert!(merger.advance());
-        assert_eq!(merger.doc(), 0);
+        let mut segments = terms.next().unwrap();
+        merger.reset(&mut segments, &[0, 1]);
+        assert_eq!(merger.advance(&mut segments), Some((0, 0)));
 
-        merger.reset(terms.next().unwrap());
+        let mut segments = terms.next().unwrap();
+        merger.reset(&mut segments, &[0, 1]);
         assert_eq!(
-            collect(&mut merger),
+            collect(&mut merger, &mut segments),
             vec![(0, 1, vec![1]), (1, 1, vec![0]), (3, 1, vec![1])]
         );
         Ok(())
