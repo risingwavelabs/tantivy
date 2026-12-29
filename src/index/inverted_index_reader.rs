@@ -1,4 +1,10 @@
+#[cfg(feature = "quickwit")]
+use std::collections::HashMap;
 use std::io;
+#[cfg(feature = "quickwit")]
+use std::ops::Range;
+#[cfg(feature = "quickwit")]
+use std::sync::Arc;
 
 use common::json_path_writer::JSON_END_OF_PATH;
 #[cfg(feature = "quickwit")]
@@ -11,6 +17,8 @@ use itertools::Itertools;
 #[cfg(feature = "quickwit")]
 use tantivy_fst::automaton::{AlwaysMatch, Automaton};
 
+#[cfg(feature = "quickwit")]
+use crate::directory::FileHandle;
 use crate::directory::FileSlice;
 use crate::positions::PositionReader;
 use crate::postings::{BlockSegmentPostings, SegmentPostings, TermInfo};
@@ -61,6 +69,9 @@ pub struct InvertedIndexReader {
     positions_file_slice: FileSlice,
     record_option: IndexRecordOption,
     total_num_tokens: u64,
+    /// Terms that were already looked up in `termdict`.
+    #[cfg(feature = "quickwit")]
+    known_terms: HashMap<Term, TermInfo>,
 }
 
 /// Object that records the amount of space used by a field in an inverted index.
@@ -105,6 +116,8 @@ impl InvertedIndexReader {
             positions_file_slice,
             record_option,
             total_num_tokens,
+            #[cfg(feature = "quickwit")]
+            known_terms: HashMap::new(),
         })
     }
 
@@ -117,11 +130,17 @@ impl InvertedIndexReader {
             positions_file_slice: FileSlice::empty(),
             record_option,
             total_num_tokens: 0u64,
+            #[cfg(feature = "quickwit")]
+            known_terms: HashMap::new(),
         }
     }
 
     /// Returns the term info associated with the term.
     pub fn get_term_info(&self, term: &Term) -> io::Result<Option<TermInfo>> {
+        #[cfg(feature = "quickwit")]
+        if let Some(term_info) = self.known_terms.get(term) {
+            return Ok(Some(term_info.clone()));
+        }
         self.termdict.get(term.serialized_value_bytes())
     }
 
@@ -341,6 +360,41 @@ impl InvertedIndexReader {
 
 #[cfg(feature = "quickwit")]
 impl InvertedIndexReader {
+    /// Returns the ranges of the postings and of the positions of a term in the files that contain
+    /// them.
+    pub fn file_ranges(&self, term_info: &TermInfo) -> (Range<usize>, Range<usize>) {
+        let file_range =
+            |slice: &FileSlice, range: &Range<usize>| slice.slice(range.clone()).range();
+        (
+            file_range(&self.postings_file_slice, &term_info.postings_range),
+            file_range(&self.positions_file_slice, &term_info.positions_range),
+        )
+    }
+
+    /// Returns the same reader, except that it does not look up `terms` again, and that it reads
+    /// postings and positions from other files.
+    ///
+    /// The files have the same layout as those of this reader, but may contain only the
+    /// [`Self::file_ranges`] of `terms`. This allows to read the data of all terms of a query in
+    /// advance, and then search synchronously, without a cache that outlives the query in the
+    /// directory.
+    pub fn with_terms(
+        &self,
+        terms: impl IntoIterator<Item = (Term, TermInfo)>,
+        postings_file: Arc<dyn FileHandle>,
+        positions_file: Arc<dyn FileHandle>,
+    ) -> InvertedIndexReader {
+        let slice = |file, slice: &FileSlice| FileSlice::new(file).slice(slice.range());
+        InvertedIndexReader {
+            termdict: self.termdict.clone(),
+            postings_file_slice: slice(postings_file, &self.postings_file_slice),
+            positions_file_slice: slice(positions_file, &self.positions_file_slice),
+            record_option: self.record_option,
+            total_num_tokens: self.total_num_tokens,
+            known_terms: terms.into_iter().collect(),
+        }
+    }
+
     pub(crate) async fn get_term_info_async(&self, term: &Term) -> io::Result<Option<TermInfo>> {
         self.termdict.get_async(term.serialized_value_bytes()).await
     }

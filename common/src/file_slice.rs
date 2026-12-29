@@ -214,6 +214,11 @@ impl FileSlice {
         }
     }
 
+    /// Returns the range of the underlying file that this slice covers.
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
     /// Creates an empty FileSlice
     pub fn empty() -> FileSlice {
         const EMPTY_SLICE: &[u8] = &[];

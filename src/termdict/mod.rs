@@ -36,6 +36,8 @@ pub type TermOrdinal = u64;
 
 use std::io;
 
+#[cfg(feature = "quickwit")]
+use common::file_slice::FileHandle;
 use common::file_slice::FileSlice;
 use common::BinarySerializable;
 pub use common::{KeyTracking, WithoutKeys};
@@ -167,6 +169,13 @@ impl TermDictionary {
     #[doc(hidden)]
     pub async fn warm_up_dictionary(&self) -> io::Result<()> {
         self.0.warm_up_dictionary().await
+    }
+
+    #[cfg(feature = "quickwit")]
+    /// Returns the same dictionary, except that its blocks are read from another file, which can
+    /// at least read the [`Self::file_slice_for_range`] of the terms that are looked up.
+    pub fn with_file(&self, file: std::sync::Arc<dyn FileHandle>) -> Self {
+        TermDictionary(self.0.with_file(file))
     }
 
     #[cfg(feature = "quickwit")]

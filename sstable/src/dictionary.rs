@@ -7,7 +7,7 @@ use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
 use common::bounds::{TransformBound, transform_bound_inner_res};
-use common::file_slice::FileSlice;
+use common::file_slice::{FileHandle, FileSlice};
 use common::{BinarySerializable, ByteCount, OwnedBytes};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
@@ -306,6 +306,26 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
             num_terms,
             phantom_data: PhantomData,
         })
+    }
+
+    /// Returns the same dictionary, except that its blocks are read from another file.
+    ///
+    /// The file has the same layout as the file of this dictionary, but it is enough if it can read
+    /// the [`Self::file_slice_for_range`] of the keys that are looked up.
+    pub fn with_file(&self, file: Arc<dyn FileHandle>) -> Self {
+        let sstable_slice = if self.num_terms == 0 {
+            // It has no blocks, and may be a dictionary that is not in any file.
+            self.sstable_slice.clone()
+        } else {
+            FileSlice::new(file).slice(self.sstable_slice.range())
+        };
+        Dictionary {
+            sstable_slice,
+            sstable_index: self.sstable_index.clone(),
+            num_bytes: self.num_bytes,
+            num_terms: self.num_terms,
+            phantom_data: PhantomData,
+        }
     }
 
     /// Creates a term dictionary from the supplied bytes.

@@ -292,6 +292,20 @@ impl SegmentReader {
         Ok(inv_idx_reader)
     }
 
+    /// Returns a reader of the same segment that uses `inverted_index` for `field`.
+    ///
+    /// This is useful together with `InvertedIndexReader::with_terms`.
+    pub fn with_inverted_index(
+        &self,
+        field: Field,
+        inverted_index: Arc<InvertedIndexReader>,
+    ) -> SegmentReader {
+        SegmentReader {
+            inv_idx_reader_cache: Arc::new(RwLock::new(HashMap::from([(field, inverted_index)]))),
+            ..self.clone()
+        }
+    }
+
     /// Returns the list of fields that have been indexed in the segment.
     /// The field list includes the field defined in the schema as well as the fields
     /// that have been indexed as a part of a JSON field.
@@ -624,10 +638,22 @@ impl fmt::Debug for SegmentReader {
 
 #[cfg(test)]
 mod test {
+    #[cfg(feature = "quickwit")]
+    use std::ops::{Bound, Range};
+
+    #[cfg(feature = "quickwit")]
+    use common::{HasLen, OwnedBytes};
+
     use super::*;
+    #[cfg(feature = "quickwit")]
+    use crate::directory::FileHandle;
     use crate::index::Index;
+    #[cfg(feature = "quickwit")]
+    use crate::query::{EnableScoring, PhraseQuery, Query};
     use crate::schema::{Term, STORED, TEXT};
     use crate::IndexWriter;
+    #[cfg(feature = "quickwit")]
+    use crate::{DocSet, TERMINATED};
 
     #[track_caller]
     fn assert_merge(fields_metadatas: &[Vec<FieldMetadata>], expected: &[FieldMetadata]) {
@@ -848,6 +874,110 @@ mod test {
         let searcher = index.reader()?.searcher();
         let docs: Vec<DocId> = searcher.segment_reader(0).doc_ids_alive().collect();
         assert_eq!(vec![0u32, 2u32], docs);
+        Ok(())
+    }
+
+    /// The parts of a file that were read in advance.
+    #[cfg(feature = "quickwit")]
+    #[derive(Debug)]
+    struct LoadedRanges {
+        len: usize,
+        ranges: Vec<(Range<usize>, OwnedBytes)>,
+    }
+
+    #[cfg(feature = "quickwit")]
+    impl HasLen for LoadedRanges {
+        fn len(&self) -> usize {
+            self.len
+        }
+    }
+
+    #[cfg(feature = "quickwit")]
+    impl FileHandle for LoadedRanges {
+        fn read_bytes(&self, range: Range<usize>) -> io::Result<OwnedBytes> {
+            (self.ranges.iter())
+                .find(|(loaded, _)| loaded.start <= range.start && range.end <= loaded.end)
+                .map(|(loaded, data)| {
+                    data.slice(range.start - loaded.start..range.end - loaded.start)
+                })
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        }
+    }
+
+    #[cfg(feature = "quickwit")]
+    #[test]
+    fn test_search_with_data_of_the_query_terms() -> crate::Result<()> {
+        let mut schema_builder = Schema::builder();
+        let other = schema_builder.add_text_field("other", TEXT);
+        let unused = schema_builder.add_text_field("unused", TEXT);
+        let field = schema_builder.add_text_field("field", TEXT);
+        let index = Index::create_in_ram(schema_builder.build());
+        let mut writer: IndexWriter = index.writer_for_tests()?;
+        for i in 0..1000 {
+            let text = ["a b c", "b a c", "c a b"][i % 3];
+            // The unique terms fill several blocks of the dictionary.
+            writer.add_document(doc!(other => text, field => format!("{text} b{i} unique{i}")))?;
+        }
+        writer.commit()?;
+        let searcher = index.reader()?.searcher();
+        let segment_reader = searcher.segment_reader(0);
+        let inverted_index = segment_reader.inverted_index(field)?;
+
+        let term = |text: &str| Term::from_field_text(field, text);
+        // Files that contain only the data of the terms.
+        let load = |component, ranges: Vec<Range<usize>>| -> crate::Result<Arc<dyn FileHandle>> {
+            let file = segment_reader.open_read(component)?;
+            let ranges = (ranges.into_iter())
+                .map(|range| Ok((range.clone(), file.read_bytes_slice(range)?)))
+                .collect::<io::Result<_>>()?;
+            Ok(Arc::new(LoadedRanges {
+                len: file.len(),
+                ranges,
+            }))
+        };
+        // The dictionary of a field without terms is not in the file.
+        let file = load(SegmentComponent::Terms, vec![])?;
+        let unused = segment_reader.inverted_index(unused)?;
+        assert_eq!(unused.terms().with_file(file).get("a")?, None);
+        let (mut terms, mut postings_ranges, mut positions_ranges) = (vec![], vec![], vec![]);
+        for text in ["a", "b"] {
+            let term = term(text);
+            let key = term.serialized_value_bytes();
+            let block = (inverted_index.terms())
+                .file_slice_for_range((Bound::Included(key), Bound::Included(key)), None);
+            assert!(block.len() < segment_reader.open_read(SegmentComponent::Terms)?.len() / 2);
+            let block = load(SegmentComponent::Terms, vec![block.range()])?;
+            let term_info = (inverted_index.terms()).with_file(block).get(key)?.unwrap();
+            let (postings, positions) = inverted_index.file_ranges(&term_info);
+            postings_ranges.push(postings);
+            positions_ranges.push(positions);
+            terms.push((term, term_info));
+        }
+        let loaded = segment_reader.with_inverted_index(
+            field,
+            Arc::new(inverted_index.with_terms(
+                terms,
+                load(SegmentComponent::Postings, postings_ranges)?,
+                load(SegmentComponent::Positions, positions_ranges)?,
+            )),
+        );
+
+        let search = |reader: &SegmentReader, terms: [&str; 2]| -> crate::Result<Vec<DocId>> {
+            let mut scorer = PhraseQuery::new(terms.map(term).to_vec())
+                .weight(EnableScoring::disabled_from_schema(reader.schema()))?
+                .scorer(reader, 1.0)?;
+            let mut docs = vec![];
+            while scorer.doc() != TERMINATED {
+                docs.push(scorer.doc());
+                scorer.advance();
+            }
+            Ok(docs)
+        };
+        let expected = search(segment_reader, ["a", "b"])?;
+        assert_eq!(expected.len(), 667);
+        assert_eq!(search(&loaded, ["a", "b"])?, expected);
+        assert!(search(&loaded, ["a", "unique7"]).is_err());
+        assert!(search(segment_reader, ["a", "unique7"]).is_ok());
         Ok(())
     }
 }

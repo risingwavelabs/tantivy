@@ -11,7 +11,9 @@ use super::{BlockReader, value, vint};
 
 const FOUR_BIT_LIMITS: usize = 1 << 4;
 const VINT_MODE: u8 = 1u8;
-const BLOCK_LEN: usize = 4_000;
+/// A lookup decodes the values of a whole block, so smaller blocks make it faster. The index of the
+/// blocks is still small.
+const BLOCK_LEN: usize = 1_000;
 
 /// Incrementally compares delta-encoded keys with a fixed target key.
 pub(crate) struct DeltaKeyComparator {
