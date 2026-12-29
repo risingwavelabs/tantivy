@@ -36,10 +36,10 @@ pub type TermOrdinal = u64;
 
 use std::io;
 
-#[cfg(feature = "quickwit")]
-use common::file_slice::FileHandle;
 use common::file_slice::FileSlice;
 use common::BinarySerializable;
+#[cfg(feature = "quickwit")]
+use common::OwnedBytes;
 pub use common::{KeyTracking, WithoutKeys};
 use tantivy_fst::Automaton;
 
@@ -172,10 +172,16 @@ impl TermDictionary {
     }
 
     #[cfg(feature = "quickwit")]
-    /// Returns the same dictionary, except that its blocks are read from another file, which can
-    /// at least read the [`Self::file_slice_for_range`] of the terms that are looked up.
-    pub fn with_file(&self, file: std::sync::Arc<dyn FileHandle>) -> Self {
-        TermDictionary(self.0.with_file(file))
+    /// Returns the range of the sstable block that may contain `key` in the file of this
+    /// dictionary, or `None` if there is no such block.
+    pub fn block_range(&self, key: &[u8]) -> Option<std::ops::Range<usize>> {
+        self.0.block_range(key)
+    }
+
+    #[cfg(feature = "quickwit")]
+    /// Lookups the value corresponding to the key in the block at its [`Self::block_range`].
+    pub fn get_in_block(&self, key: &[u8], block: OwnedBytes) -> io::Result<Option<TermInfo>> {
+        self.0.get_in_block(key, block)
     }
 
     #[cfg(feature = "quickwit")]

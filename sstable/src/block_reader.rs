@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io;
 use std::ops::Range;
 
 use common::OwnedBytes;
@@ -6,7 +6,8 @@ use common::OwnedBytes;
 use zstd::bulk::Decompressor;
 
 pub struct BlockReader {
-    buffer: Vec<u8>,
+    /// The uncompressed content of the current block.
+    buffer: OwnedBytes,
     reader: OwnedBytes,
     next_readers: std::vec::IntoIter<(OwnedBytes, u64)>,
     offset: usize,
@@ -22,7 +23,7 @@ pub struct BlockReader {
 impl BlockReader {
     pub fn new(reader: OwnedBytes) -> BlockReader {
         BlockReader {
-            buffer: Vec::new(),
+            buffer: OwnedBytes::empty(),
             reader,
             next_readers: Vec::new().into_iter(),
             offset: 0,
@@ -38,7 +39,7 @@ impl BlockReader {
             .next()
             .unwrap_or_else(|| (OwnedBytes::empty(), 0));
         BlockReader {
-            buffer: Vec::new(),
+            buffer: OwnedBytes::empty(),
             reader,
             next_readers,
             offset: 0,
@@ -67,7 +68,7 @@ impl BlockReader {
 
     pub fn read_block(&mut self) -> io::Result<bool> {
         self.offset = 0;
-        self.buffer.clear();
+        self.buffer = OwnedBytes::empty();
 
         loop {
             let block_len = match self.reader.len() {
@@ -109,10 +110,10 @@ impl BlockReader {
                 {
                     let required_capacity =
                         Decompressor::upper_bound(&self.reader[..block_len]).unwrap_or(1024 * 1024);
-                    self.buffer.reserve(required_capacity);
+                    let mut buffer = Vec::with_capacity(required_capacity);
                     Decompressor::new()?
-                        .decompress_to_buffer(&self.reader[..block_len], &mut self.buffer)?;
-
+                        .decompress_to_buffer(&self.reader[..block_len], &mut buffer)?;
+                    self.buffer = OwnedBytes::new(buffer);
                     self.reader.advance(block_len);
                 }
 
@@ -123,8 +124,8 @@ impl BlockReader {
                     ));
                 }
             } else {
-                self.buffer.resize(block_len, 0u8);
-                self.reader.read_exact(&mut self.buffer[..])?;
+                self.buffer = self.reader.slice(0..block_len);
+                self.reader.advance(block_len);
             }
 
             return Ok(true);

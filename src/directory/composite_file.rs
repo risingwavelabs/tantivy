@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::ops::Range;
+use std::sync::Arc;
 
 use common::{BinarySerializable, CountingWriter, HasLen, VInt};
 
@@ -94,7 +95,7 @@ impl<W: TerminatingWrite + Write> CompositeWrite<W> {
 #[derive(Clone)]
 pub struct CompositeFile {
     data: FileSlice,
-    offsets_index: HashMap<FileAddr, Range<usize>>,
+    offsets_index: Arc<HashMap<FileAddr, Range<usize>>>,
 }
 
 impl std::fmt::Debug for CompositeFile {
@@ -140,7 +141,7 @@ impl CompositeFile {
 
         Ok(CompositeFile {
             data: data.slice_to(footer_start),
-            offsets_index: field_index,
+            offsets_index: Arc::new(field_index),
         })
     }
 
@@ -148,7 +149,7 @@ impl CompositeFile {
     /// no fields.
     pub fn empty() -> CompositeFile {
         CompositeFile {
-            offsets_index: HashMap::new(),
+            offsets_index: Arc::new(HashMap::new()),
             data: FileSlice::empty(),
         }
     }
@@ -170,7 +171,7 @@ impl CompositeFile {
     /// Returns the space usage per field in this composite file.
     pub fn space_usage(&self, schema: &Schema) -> PerFieldSpaceUsage {
         let mut fields = Vec::new();
-        for (&field_addr, byte_range) in &self.offsets_index {
+        for (&field_addr, byte_range) in self.offsets_index.iter() {
             let field_name = schema.get_field_name(field_addr.field).to_string();
             let mut field_usage = FieldUsage::empty(field_name);
             field_usage.add_field_idx(field_addr.idx, byte_range.len().into());

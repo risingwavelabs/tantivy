@@ -11,9 +11,10 @@ use super::{BlockReader, value, vint};
 
 const FOUR_BIT_LIMITS: usize = 1 << 4;
 const VINT_MODE: u8 = 1u8;
-/// A lookup decodes the values of a whole block, so smaller blocks make it faster. The index of the
-/// blocks is still small.
-const BLOCK_LEN: usize = 1_000;
+const BLOCK_LEN: usize = 4_000;
+/// A lookup decodes all values of a block and scans its keys, so blocks with fewer keys make it
+/// faster. The index of the blocks is still small.
+const MAX_BLOCK_KEYS: usize = 32;
 
 /// Incrementally compares delta-encoded keys with a fixed target key.
 pub(crate) struct DeltaKeyComparator {
@@ -94,6 +95,7 @@ where W: io::Write
     block: Vec<u8>,
     write: CountingWriter<BufWriter<W>>,
     value_writer: TValueWriter,
+    num_values: usize,
     // Only here to avoid allocations.
     stateless_buffer: Vec<u8>,
     block_len: usize,
@@ -109,6 +111,7 @@ where
             block: Vec::with_capacity(BLOCK_LEN * 2),
             write: CountingWriter::wrap(BufWriter::new(wrt)),
             value_writer: TValueWriter::default(),
+            num_values: 0,
             stateless_buffer: Vec::new(),
             block_len: BLOCK_LEN,
         }
@@ -127,6 +130,7 @@ where
         let buffer: &mut Vec<u8> = &mut self.stateless_buffer;
         self.value_writer.serialize_block(buffer);
         self.value_writer.clear();
+        self.num_values = 0;
 
         let block_len = buffer.len() + self.block.len();
 
@@ -188,10 +192,11 @@ where
 
     pub(crate) fn write_value(&mut self, value: &TValueWriter::Value) {
         self.value_writer.write(value);
+        self.num_values += 1;
     }
 
     pub fn flush_block_if_required(&mut self) -> io::Result<Option<Range<usize>>> {
-        if self.block.len() > self.block_len {
+        if self.block.len() > self.block_len || self.num_values >= MAX_BLOCK_KEYS {
             return self.flush_block();
         }
         Ok(None)

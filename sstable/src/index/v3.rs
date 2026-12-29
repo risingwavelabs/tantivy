@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use common::{BinarySerializable, FixedSize, OwnedBytes};
 use tantivy_bitpacker::{BitPacker, compute_num_bits};
-use tantivy_fst::raw::Fst;
-use tantivy_fst::{Automaton, IntoStreamer, Map, Streamer};
+use tantivy_fst::raw::{CompiledAddr, Fst, Output};
+use tantivy_fst::{Automaton, Map, Streamer};
 
 use super::{BlockAddr, BlockStartAddr};
 use crate::block_match_automaton::can_block_match_automaton;
@@ -14,6 +14,21 @@ use crate::{SSTableDataCorruption, TermOrdinal};
 pub struct SSTableIndexV3 {
     fst_index: Arc<Map<OwnedBytes>>,
     block_addr_store: BlockAddrStore,
+}
+
+/// Returns the value of the smallest key at or below the node at `addr`.
+fn first_value(fst: &Fst<OwnedBytes>, addr: CompiledAddr, mut output: Output) -> Option<u64> {
+    let mut node = fst.node(addr);
+    while !node.is_final() {
+        if node.is_empty() {
+            // There are no keys at all.
+            return None;
+        }
+        let transition = node.transition(0);
+        output = output.cat(transition.out);
+        node = fst.node(transition.addr);
+    }
+    Some(output.cat(node.final_output()).value())
 }
 
 impl SSTableIndexV3 {
@@ -44,12 +59,33 @@ impl SSTableIndexV3 {
     ///
     /// Returns None if `key` is lexicographically after the last key recorded.
     pub(crate) fn locate_with_key(&self, key: &[u8]) -> Option<u64> {
-        self.fst_index
-            .range()
-            .ge(key)
-            .into_stream()
-            .next()
-            .map(|(_key, id)| id)
+        // Same as the first value of a stream of the keys that are greater or equal, but without
+        // building a stream.
+        let fst = self.fst_index.as_fst();
+        let mut node = fst.root();
+        let mut output = Output::zero();
+        // The first transition to greater keys, and the output before it.
+        let mut greater = None;
+        for &byte in key {
+            let equal = node.find_input(byte);
+            let next = match equal {
+                Some(index) => index + 1,
+                None => (0..node.len())
+                    .find(|&index| node.transition(index).inp > byte)
+                    .unwrap_or(node.len()),
+            };
+            if next < node.len() {
+                greater = Some((node.transition(next), output));
+            }
+            let Some(index) = equal else {
+                let (transition, prefix) = greater?;
+                return first_value(fst, transition.addr, prefix.cat(transition.out));
+            };
+            let transition = node.transition(index);
+            output = output.cat(transition.out);
+            node = fst.node(transition.addr);
+        }
+        first_value(fst, node.addr(), output)
     }
 
     /// Get the [`BlockAddr`] of the block that would contain `key`.
@@ -597,6 +633,8 @@ fn find_best_slope(elements: impl Iterator<Item = (usize, u64)> + Clone) -> (u32
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use common::OwnedBytes;
 
     use super::*;
@@ -634,6 +672,46 @@ mod tests {
         assert_eq!(sstable_index.locate_with_ord(4), 0);
         assert_eq!(sstable_index.locate_with_ord(5), 1);
         assert_eq!(sstable_index.locate_with_ord(100), 3);
+    }
+
+    #[test]
+    fn test_locate_with_key() {
+        // Keys over a small alphabet share prefixes, and some are prefixes of others.
+        let keys: BTreeSet<Vec<u8>> = (0..400u32)
+            .map(|i| {
+                let bits = i.wrapping_mul(0x9E37_79B9);
+                (0..1 + bits % 5)
+                    .map(|j| b"\x00am\xff"[(bits >> (8 + 2 * j)) as usize % 4])
+                    .collect()
+            })
+            .collect();
+        let keys: Vec<_> = keys.into_iter().collect();
+        let mut sstable_builder = SSTableIndexBuilder::default();
+        for (i, key) in keys.iter().enumerate() {
+            sstable_builder.add_block(key, i * 10..(i + 1) * 10, i as u64);
+        }
+        let mut buffer: Vec<u8> = Vec::new();
+        let fst_len = sstable_builder.serialize(&mut buffer).unwrap();
+        let sstable_index = SSTableIndexV3::load(OwnedBytes::new(buffer), fst_len).unwrap();
+
+        let mut num_missing = 0;
+        for i in 0..6u32.pow(5) {
+            // All keys of up to 5 bytes, also with bytes that are not in the index.
+            let target: Vec<u8> = (0..5)
+                .map(|j| i / 6u32.pow(j) % 6)
+                .take_while(|&digit| digit > 0)
+                .map(|digit| b"\x00abm\xff"[digit as usize - 1])
+                .collect();
+            let expected = keys.partition_point(|key| *key < target);
+            let expected = (expected < keys.len()).then_some(expected as u64);
+            num_missing += expected.is_none() as u32;
+            assert_eq!(
+                sstable_index.locate_with_key(&target),
+                expected,
+                "{target:?}"
+            );
+        }
+        assert!(num_missing > 0);
     }
 
     #[test]

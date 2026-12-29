@@ -3,11 +3,11 @@
 use std::cmp::Ordering;
 use std::io;
 use std::marker::PhantomData;
-use std::ops::{Bound, RangeBounds};
+use std::ops::{Bound, Range, RangeBounds};
 use std::sync::Arc;
 
 use common::bounds::{TransformBound, transform_bound_inner_res};
-use common::file_slice::{FileHandle, FileSlice};
+use common::file_slice::FileSlice;
 use common::{BinarySerializable, ByteCount, OwnedBytes};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
@@ -308,24 +308,27 @@ impl<TSSTable: SSTable> Dictionary<TSSTable> {
         })
     }
 
-    /// Returns the same dictionary, except that its blocks are read from another file.
+    /// Returns the range of the block that may contain `key` in the file of this dictionary, or
+    /// `None` if there is no such block.
     ///
-    /// The file has the same layout as the file of this dictionary, but it is enough if it can read
-    /// the [`Self::file_slice_for_range`] of the keys that are looked up.
-    pub fn with_file(&self, file: Arc<dyn FileHandle>) -> Self {
-        let sstable_slice = if self.num_terms == 0 {
+    /// Together with [`Self::get_in_block`], this allows to read the blocks of many keys in
+    /// advance.
+    pub fn block_range(&self, key: &[u8]) -> Option<Range<usize>> {
+        if self.num_terms == 0 {
             // It has no blocks, and may be a dictionary that is not in any file.
-            self.sstable_slice.clone()
-        } else {
-            FileSlice::new(file).slice(self.sstable_slice.range())
-        };
-        Dictionary {
-            sstable_slice,
-            sstable_index: self.sstable_index.clone(),
-            num_bytes: self.num_bytes,
-            num_terms: self.num_terms,
-            phantom_data: PhantomData,
+            return None;
         }
+        let block_addr = self.sstable_index.get_block_with_key(key)?;
+        Some(self.sstable_slice.slice(block_addr.byte_range).range())
+    }
+
+    /// Lookups the value corresponding to the key in the block at its [`Self::block_range`].
+    pub fn get_in_block(
+        &self,
+        key: &[u8],
+        block: OwnedBytes,
+    ) -> io::Result<Option<TSSTable::Value>> {
+        self.do_get(key, TSSTable::delta_reader(block))
     }
 
     /// Creates a term dictionary from the supplied bytes.

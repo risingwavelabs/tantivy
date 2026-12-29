@@ -639,7 +639,7 @@ impl fmt::Debug for SegmentReader {
 #[cfg(test)]
 mod test {
     #[cfg(feature = "quickwit")]
-    use std::ops::{Bound, Range};
+    use std::ops::Range;
 
     #[cfg(feature = "quickwit")]
     use common::{HasLen, OwnedBytes};
@@ -936,18 +936,22 @@ mod test {
             }))
         };
         // The dictionary of a field without terms is not in the file.
-        let file = load(SegmentComponent::Terms, vec![])?;
         let unused = segment_reader.inverted_index(unused)?;
-        assert_eq!(unused.terms().with_file(file).get("a")?, None);
+        assert_eq!(unused.terms().block_range(b"a"), None);
+        assert_eq!(inverted_index.terms().block_range(b"z"), None);
+        let terms_file = segment_reader.open_read(SegmentComponent::Terms)?;
         let (mut terms, mut postings_ranges, mut positions_ranges) = (vec![], vec![], vec![]);
         for text in ["a", "b"] {
             let term = term(text);
             let key = term.serialized_value_bytes();
-            let block = (inverted_index.terms())
-                .file_slice_for_range((Bound::Included(key), Bound::Included(key)), None);
-            assert!(block.len() < segment_reader.open_read(SegmentComponent::Terms)?.len() / 2);
-            let block = load(SegmentComponent::Terms, vec![block.range()])?;
-            let term_info = (inverted_index.terms()).with_file(block).get(key)?.unwrap();
+            let block = inverted_index.terms().block_range(key).unwrap();
+            assert!(block.len() < terms_file.len() / 2);
+            let block = terms_file.read_bytes_slice(block)?;
+            assert_eq!(
+                (inverted_index.terms()).get_in_block(b"a missing term", block.clone())?,
+                None
+            );
+            let term_info = (inverted_index.terms()).get_in_block(key, block)?.unwrap();
             let (postings, positions) = inverted_index.file_ranges(&term_info);
             postings_ranges.push(postings);
             positions_ranges.push(positions);

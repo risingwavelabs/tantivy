@@ -56,13 +56,16 @@ impl ValueReader for TermInfoValueReader {
     fn load(&mut self, mut data: &[u8]) -> io::Result<usize> {
         let len_before = data.len();
         self.term_infos.clear();
-        let num_els = VInt::deserialize_u64(&mut data)?;
-        let mut postings_start = VInt::deserialize_u64(&mut data)? as usize;
-        let mut positions_start = VInt::deserialize_u64(&mut data)? as usize;
+        let num_els = read_vint(&mut data)?;
+        let mut postings_start = read_vint(&mut data)? as usize;
+        let mut positions_start = read_vint(&mut data)? as usize;
+        // Each element takes at least three bytes.
+        self.term_infos
+            .reserve(data.len().min(num_els as usize * 3) / 3);
         for _ in 0..num_els {
-            let doc_freq = VInt::deserialize_u64(&mut data)? as u32;
-            let postings_num_bytes = VInt::deserialize_u64(&mut data)?;
-            let positions_num_bytes = VInt::deserialize_u64(&mut data)?;
+            let doc_freq = read_vint(&mut data)? as u32;
+            let postings_num_bytes = read_vint(&mut data)?;
+            let positions_num_bytes = read_vint(&mut data)?;
             let postings_end = postings_start + postings_num_bytes as usize;
             let positions_end = positions_start + positions_num_bytes as usize;
             let term_info = TermInfo {
@@ -77,6 +80,24 @@ impl ValueReader for TermInfoValueReader {
         let consumed_len = len_before - data.len();
         Ok(consumed_len)
     }
+}
+
+/// Same as `VInt::deserialize_u64`, which is much slower because it reads each byte with `Read`. A
+/// lookup of a term decodes all values of its block.
+#[inline]
+fn read_vint(data: &mut &[u8]) -> io::Result<u64> {
+    let mut result = 0u64;
+    for (i, &byte) in data.iter().take(10).enumerate() {
+        result |= u64::from(byte & 127) << (7 * i);
+        if byte >= 128 {
+            *data = &data[i + 1..];
+            return Ok(result);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Reach end of buffer while reading VInt",
+    ))
 }
 
 #[derive(Default)]
